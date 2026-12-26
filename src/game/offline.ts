@@ -1,22 +1,26 @@
 /**
  * Dopočet postupu, který proběhl, když hráč hru neměl otevřenou.
  *
- * Přehrává stejnou logiku jako běžící hra (`resolveQuest`), jen zrychleně:
- * pro každého hrdinu posouvá jeho hodiny dopředu a dokončuje jednu výpravu za
- * druhou, dokud se do uplynulého času vejdou. Hrdina bez zapnutého opakování
- * dokončí nejvýš tu jednu výpravu, na které byl.
+ * Používá stejnou simulaci jako běžící hra (`advanceTime`), jen ji pustí přes
+ * celou dobu nepřítomnosti najednou. Hrdina bez zapnutého opakování dokončí
+ * nejvýš tu jednu výpravu, na které byl; hrdina s opakováním plní výpravy dál,
+ * mezi nimi si v gildě odpočine, když je zraněný.
  */
-import { GameState, Hero, Quest, OfflineReport } from '../types';
-import { Rng, defaultRng, effectiveQuestDuration, totalMaterials } from './rules';
-import { resolveQuest, addMaterials } from './quests';
+import { GameState, OfflineReport } from '../types';
+import { Rng, defaultRng, totalMaterials } from './rules';
+import { advanceTime, shiftTimeline, SimEvent } from './simulation';
+import { formatDuration, formatNumber } from './text';
 
 /** Nejvíc 8 hodin – delší nepřítomnost se dál nesčítá. */
 export const OFFLINE_CAP_MS = 8 * 60 * 60 * 1000;
 
-/** Pojistka proti zacyklení u velmi krátkých výprav. */
-const MAX_QUESTS_PER_HERO = 500;
+/** Kratší pauza (přepnutí záložky, reload) se nehlásí jako nepřítomnost. */
+export const OFFLINE_REPORT_THRESHOLD_MS = 60_000;
 
-const emptyReport = (elapsedMs: number, cappedMs: number): OfflineReport => ({
+/** Pojistka proti zacyklení u velmi krátkých výprav. */
+export const MAX_QUESTS_PER_HERO = 2000;
+
+export const emptyReport = (elapsedMs: number, cappedMs: number): OfflineReport => ({
   elapsedMs,
   cappedMs,
   questsCompleted: 0,
@@ -24,12 +28,69 @@ const emptyReport = (elapsedMs: number, cappedMs: number): OfflineReport => ({
   goldEarned: 0,
   xpEarned: 0,
   materialsEarned: 0,
-  itemsFound: 0
+  itemsFound: 0,
+  levelsGained: 0,
+  potionsUsed: 0,
+  eventsFound: 0,
+  heroesDied: 0,
+  itemsSold: 0,
+  salesGold: 0
 });
+
+/** Sečte události do přehledu nepřítomnosti. */
+export const summarizeEvents = (events: SimEvent[], elapsedMs: number, cappedMs: number): OfflineReport => {
+  const report = emptyReport(elapsedMs, cappedMs);
+  events.forEach(event => {
+    if (event.type === 'potion') {
+      report.potionsUsed = (report.potionsUsed ?? 0) + 1;
+      return;
+    }
+    if (event.type === 'autoSell') {
+      report.itemsSold = (report.itemsSold ?? 0) + event.count;
+      report.salesGold = (report.salesGold ?? 0) + event.gold;
+      return;
+    }
+    if (event.type !== 'expedition') return;
+    const { outcome } = event;
+    if (outcome.success) report.questsCompleted++;
+    else report.questsFailed++;
+    report.goldEarned += outcome.goldEarned;
+    report.xpEarned += outcome.xpEarned * event.heroIds.length;
+    report.materialsEarned += outcome.materialsEarned;
+    if (outcome.loot) report.itemsFound++;
+    report.levelsGained = (report.levelsGained ?? 0) + Object.values(outcome.levelsGained).reduce((a, b) => a + b, 0);
+    if (outcome.bonus) report.eventsFound = (report.eventsFound ?? 0) + 1;
+    report.heroesDied = (report.heroesDied ?? 0) + outcome.deaths.length;
+  });
+  return report;
+};
+
+/** Spojí dva přehledy – když hráč předchozí ještě neodklikl. */
+export const mergeReports = (a: OfflineReport | null | undefined, b: OfflineReport): OfflineReport => {
+  if (!a) return b;
+  const add = (x?: number, y?: number) => (x ?? 0) + (y ?? 0);
+  return {
+    elapsedMs: a.elapsedMs + b.elapsedMs,
+    cappedMs: a.cappedMs + b.cappedMs,
+    questsCompleted: a.questsCompleted + b.questsCompleted,
+    questsFailed: a.questsFailed + b.questsFailed,
+    goldEarned: a.goldEarned + b.goldEarned,
+    xpEarned: a.xpEarned + b.xpEarned,
+    materialsEarned: a.materialsEarned + b.materialsEarned,
+    itemsFound: a.itemsFound + b.itemsFound,
+    levelsGained: add(a.levelsGained, b.levelsGained),
+    potionsUsed: add(a.potionsUsed, b.potionsUsed),
+    eventsFound: add(a.eventsFound, b.eventsFound),
+    heroesDied: add(a.heroesDied, b.heroesDied),
+    itemsSold: add(a.itemsSold, b.itemsSold),
+    salesGold: add(a.salesGold, b.salesGold)
+  };
+};
 
 export interface OfflineResult {
   state: GameState;
   report: OfflineReport | null;
+  events: SimEvent[];
 }
 
 /**
@@ -46,100 +107,30 @@ export const applyOfflineProgress = (
   rng: Rng = defaultRng
 ): OfflineResult => {
   const elapsedMs = Math.max(0, now - savedAt);
-  // Krátká pauza (přepnutí záložky, reload) se neřeší jako offline postup.
-  if (elapsedMs < 60_000) return { state, report: null };
-
   const cappedMs = Math.min(elapsedMs, OFFLINE_CAP_MS);
-  const report = emptyReport(elapsedMs, cappedMs);
-  const questById = new Map<string, Quest>(state.availableQuests.map(q => [q.id, q]));
-
-  let gold = state.gold;
-  let materialsInventory = state.materialsInventory;
-  const inventory = [...state.inventory];
-
-  // Hrdina se mohl změnit i bez dokončené výpravy (např. když jeho výprava ze
-  // hry zmizela), proto se to sleduje zvlášť od výsledků v přehledu.
-  let heroesChanged = false;
-
-  const heroes = state.heroes.map<Hero>(hero => {
-    // Pozor na `questStartTime === 0`: nulový čas je platný, proto porovnání s null.
-    if (hero.status !== 'questing' || !hero.activeQuestId || hero.questStartTime == null) return hero;
-
-    const quest = questById.get(hero.activeQuestId);
-    if (!quest) {
-      heroesChanged = true;
-      return { ...hero, status: 'idle', activeQuestId: null, questStartTime: null };
-    }
-
-    let current = hero;
-    let clock = hero.questStartTime;
-    // Hranice, za kterou se už výpravy nedopočítávají.
-    const deadline = savedAt + cappedMs;
-    let iterations = 0;
-
-    while (iterations < MAX_QUESTS_PER_HERO) {
-      const activeQuest = questById.get(current.activeQuestId ?? '') ?? quest;
-      const duration = effectiveQuestDuration(activeQuest, state.upgrades);
-      const finishesAt = clock + duration;
-      if (finishesAt > deadline) break;
-
-      const outcome = resolveQuest(
-        { ...current, status: 'questing' },
-        activeQuest,
-        { upgrades: state.upgrades, renown: state.renown },
-        rng
-      );
-
-      gold += outcome.goldEarned;
-      materialsInventory = addMaterials(materialsInventory, outcome.materials);
-      if (outcome.loot) {
-        inventory.push(outcome.loot);
-        report.itemsFound++;
-      }
-      report.goldEarned += outcome.goldEarned;
-      report.xpEarned += outcome.xpEarned;
-      report.materialsEarned += outcome.materialsEarned;
-      if (outcome.success) report.questsCompleted++;
-      else report.questsFailed++;
-
-      current = outcome.hero;
-      clock = finishesAt;
-      iterations++;
-      heroesChanged = true;
-
-      // Dál pokračuje jen hrdina s opakováním, který je naživu.
-      const canContinue = current.autoRepeat && current.status === 'idle';
-      if (!canContinue) break;
-
-      current = {
-        ...current,
-        status: 'questing',
-        activeQuestId: activeQuest.id,
-        questStartTime: clock
-      };
-    }
-
-    return current;
+  const { state: advanced, events } = advanceTime(state, savedAt, savedAt + cappedMs, rng, {
+    maxQuestsPerHero: MAX_QUESTS_PER_HERO
   });
+  // Čas nad strop se přeskočí: rozběhnuté výpravy pokračují, jako by hra stála.
+  const next = shiftTimeline(advanced, elapsedMs - cappedMs);
 
-  if (!heroesChanged) return { state, report: null };
-
-  const questsResolved = report.questsCompleted > 0 || report.questsFailed > 0;
-  const nextState: GameState = { ...state, gold, materialsInventory, inventory, heroes };
+  if (elapsedMs < OFFLINE_REPORT_THRESHOLD_MS) return { state: next, report: null, events };
+  const report = summarizeEvents(events, elapsedMs, cappedMs);
+  const anything = report.questsCompleted > 0 || report.questsFailed > 0;
   // Přehled se ukazuje jen tehdy, když se opravdu odehrála nějaká výprava.
-  return { state: nextState, report: questsResolved ? report : null };
+  return { state: next, report: anything ? report : null, events };
 };
 
 /** Souhrnná věta do deníku gildy. */
 export const describeOfflineReport = (r: OfflineReport): string => {
-  const hours = Math.floor(r.cappedMs / 3_600_000);
-  const minutes = Math.floor((r.cappedMs % 3_600_000) / 60_000);
-  const away = hours > 0 ? `${hours} h ${minutes} min` : `${minutes} min`;
-  const parts = [`Během vaší nepřítomnosti (${away}) gilda dokončila ${r.questsCompleted} výprav`];
+  const parts = [`Během vaší nepřítomnosti (${formatDuration(r.cappedMs)}) gilda dokončila ${r.questsCompleted} výprav`];
   if (r.questsFailed > 0) parts.push(`${r.questsFailed} selhalo`);
-  parts.push(`vyděláno ${r.goldEarned} zlata`);
-  if (r.materialsEarned > 0) parts.push(`nasbíráno ${r.materialsEarned} surovin`);
+  parts.push(`vyděláno ${formatNumber(r.goldEarned)} zlata`);
+  if (r.materialsEarned > 0) parts.push(`nasbíráno ${formatNumber(r.materialsEarned)} surovin`);
   if (r.itemsFound > 0) parts.push(`nalezeno ${r.itemsFound} předmětů`);
+  if ((r.itemsSold ?? 0) > 0) parts.push(`z plné truhly prodáno ${r.itemsSold} předmětů za ${formatNumber(r.salesGold ?? 0)} zlata`);
+  if ((r.levelsGained ?? 0) > 0) parts.push(`získáno ${r.levelsGained} úrovní`);
+  if ((r.potionsUsed ?? 0) > 0) parts.push(`spotřebováno ${r.potionsUsed} lektvarů`);
   return parts.join(', ') + '.';
 };
 

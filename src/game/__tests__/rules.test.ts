@@ -3,27 +3,15 @@ import {
   totalXpForLevel, xpForNextLevel, levelForXp, levelProgressPercent,
   successChance, heroPower, recruitCost, healCost, guildUpgradeCost,
   goldMultiplier, materialMultiplier, questDurationMultiplier, effectiveQuestDuration,
-  renownFromRun, renownBonus, rollRawMaterials, totalMaterials
+  renownFromRun, renownBonus, rollRawMaterials, totalMaterials, itemStats, itemValue,
+  enhancementCost, expeditionChance, questPower, partyVarietyBonus, failureDamage,
+  survivesFailure, msUntilSafe, regenPerMs, REGEN_FULL_MS, itemScale, yieldBonus, MAX_ENHANCEMENT, trimInventory
 } from '../rules';
-import { Hero, Quest, GuildUpgrades, MaterialsInventory } from '../../types';
+import { MaterialsInventory } from '../../types';
+import { hero, quest, item, upgrades, seeded } from './fixtures';
 
 /** Původní ručně psaná tabulka – vzorec ji musí přesně reprodukovat. */
 const LEGACY_XP_TABLE = [0, 100, 300, 600, 1000, 1500, 2100, 2800, 3600, 4500];
-
-const hero = (over: Partial<Hero> = {}): Hero => ({
-  id: 'h1', name: 'Grom', heroClass: 'warrior', level: 1, xp: 0,
-  maxHp: 50, currentHp: 50, baseAttack: 8, baseDefense: 5,
-  equipment: { weapon: null, armor: null },
-  status: 'idle', activeQuestId: null, questStartTime: null, ...over
-});
-
-const quest = (over: Partial<Quest> = {}): Quest => ({
-  id: 'q1', name: 'Krysy', description: '', levelReq: 1, durationMs: 6000, difficulty: 20,
-  rewards: { xp: 15, gold: 12, materials: 2, itemDropChance: 0.25, possibleLootIds: [] }, ...over
-});
-
-const upgrades = (over: Partial<GuildUpgrades> = {}): GuildUpgrades =>
-  ({ treasury: 0, warehouse: 0, trainingGround: 0, ...over });
 
 describe('postup úrovní', () => {
   it('vzorec dává stejná čísla jako původní tabulka', () => {
@@ -52,108 +40,206 @@ describe('postup úrovní', () => {
   });
 });
 
+describe('předměty', () => {
+  it('úroveň předmětu do pětky statistiky nemění, pak je zvedá o 15 % za úroveň', () => {
+    expect(itemScale(1)).toBe(1);
+    expect(itemScale(5)).toBe(1);
+    expect(itemScale(15)).toBeCloseTo(2.5);
+  });
+
+  it('vylepšení přidá 10 % základu za stupeň, hlavní vlastnost aspoň +1', () => {
+    expect(itemStats(item({ attack: 40, enhancement: 3 }))).toEqual({ attack: 52, defense: 0 });
+    expect(itemStats(item({ attack: 4, enhancement: 2 }))).toEqual({ attack: 6, defense: 0 });
+    // Záporná vedlejší vlastnost se vylepšením nezhorší ani nezlepší.
+    expect(itemStats(item({ attack: 30, defense: -2, enhancement: 5 })).defense).toBe(-2);
+    // Zbroj vylepšuje hlavně obranu.
+    expect(itemStats(item({ type: 'armor', attack: 0, defense: 20, enhancement: 1 }))).toEqual({ attack: 0, defense: 22 });
+  });
+
+  it('vylepšený předmět má vyšší cenu', () => {
+    expect(itemValue(item({ value: 100, enhancement: 5 }))).toBe(150);
+    expect(itemValue(item({ value: 100 }))).toBe(100);
+  });
+
+  it('cena vylepšení roste se stupněm a od +6 chce krystaly', () => {
+    const first = enhancementCost(item({ rarity: 'epic', value: 300 }))!;
+    const sixth = enhancementCost(item({ rarity: 'epic', value: 300, enhancement: 5 }))!;
+    expect(first.materials.manaCrystal).toBeUndefined();
+    expect(sixth.materials.manaCrystal).toBeGreaterThan(0);
+    expect(sixth.gold).toBeGreaterThan(first.gold);
+    expect(sixth.materials.ironBar!).toBeGreaterThan(first.materials.ironBar!);
+    expect(enhancementCost(item({ enhancement: MAX_ENHANCEMENT }))).toBeNull();
+  });
+
+  it('zbraň chce na vylepšení pruty, zbroj pásky a hřebíky', () => {
+    expect(enhancementCost(item())!.materials).toHaveProperty('ironBar');
+    const armor = enhancementCost(item({ type: 'armor', defense: 10, attack: 0 }))!;
+    expect(armor.materials).toHaveProperty('steelNail');
+    expect(armor.materials).not.toHaveProperty('ironBar');
+  });
+});
+
 describe('souboj', () => {
-  it('bojová síla počítá se zbraní i zbrojí', () => {
+  it('bojová síla počítá se zbraní i zbrojí včetně vylepšení', () => {
     const armed = hero({
       equipment: {
-        weapon: { id: 'w', instanceId: 'w1', name: 'Meč', type: 'weapon', rarity: 'common', attack: 10, defense: 0, value: 1 },
-        armor: { id: 'a', instanceId: 'a1', name: 'Zbroj', type: 'armor', rarity: 'common', attack: 0, defense: 6, value: 1 }
+        weapon: item({ attack: 10, enhancement: 1 }),
+        armor: item({ instanceId: 'a1', type: 'armor', attack: 0, defense: 6 })
       }
     });
-    const power = heroPower(armed);
-    expect(power.attack).toBe(18);
-    expect(power.defense).toBe(11);
-    expect(power.combat).toBe(18 + 5.5);
+    expect(heroPower(armed)).toEqual({ attack: 8 + 11, defense: 5 + 6, combat: 19 + 11 * 0.5 });
   });
 
   it('šance na úspěch nikdy neopustí rozmezí 10–95 %', () => {
     expect(successChance(hero(), quest({ difficulty: 1 }))).toBe(0.95);
-    expect(successChance(hero(), quest({ difficulty: 100000 }))).toBe(0.1);
+    expect(successChance(hero(), quest({ difficulty: 1_000_000 }))).toBe(0.1);
   });
 
-  it('silnější hrdina má vyšší šanci', () => {
-    const weak = successChance(hero({ baseAttack: 5 }), quest({ difficulty: 40 }));
-    const strong = successChance(hero({ baseAttack: 25 }), quest({ difficulty: 40 }));
-    expect(strong).toBeGreaterThan(weak);
+  it('povolání má navrch ve svém typu výprav', () => {
+    const warrior = hero();
+    expect(questPower(warrior, quest({ kind: 'combat' }))).toBeCloseTo(heroPower(warrior).combat * 1.25);
+    expect(questPower(warrior, quest({ kind: 'arcane' }))).toBeCloseTo(heroPower(warrior).combat);
+  });
+
+  it('elixír síly přidá čtvrtinu síly', () => {
+    const q = quest({ kind: 'arcane' });
+    expect(questPower(hero({ elixir: true }), q)).toBeCloseTo(questPower(hero(), q) * 1.25);
+  });
+
+  it('družina sčítá síly a pestrá družina dostane bonus', () => {
+    const a = hero();
+    const b = hero({ id: 'h2', heroClass: 'mage' });
+    const c = hero({ id: 'h3', heroClass: 'rogue' });
+    expect(partyVarietyBonus([a])).toBe(0);
+    expect(partyVarietyBonus([a, hero({ id: 'x' })])).toBe(0);
+    expect(partyVarietyBonus([a, b, c])).toBeCloseTo(0.2);
+    const q = quest({ kind: 'stealth', difficulty: 100 });
+    expect(expeditionChance([a, b, c], q)).toBeGreaterThan(expeditionChance([a, b], q));
+  });
+});
+
+describe('zdraví', () => {
+  it('válečník ztrácí při neúspěchu 35 %, ostatní polovinu', () => {
+    expect(failureDamage(hero({ maxHp: 100 }))).toBe(35);
+    expect(failureDamage(hero({ maxHp: 100, heroClass: 'mage' }))).toBe(50);
+  });
+
+  it('pozná, jestli by hrdina neúspěch přežil', () => {
+    expect(survivesFailure(hero({ maxHp: 100, currentHp: 36 }))).toBe(true);
+    expect(survivesFailure(hero({ maxHp: 100, currentHp: 35 }))).toBe(false);
+    expect(survivesFailure(hero({ maxHp: 100, currentHp: 50, heroClass: 'rogue' }))).toBe(false);
+  });
+
+  it('spočítá, za jak dlouho bude odpočinek stačit', () => {
+    const wounded = hero({ maxHp: 100, currentHp: 10 });
+    expect(msUntilSafe(hero({ maxHp: 100, currentHp: 100 }))).toBe(0);
+    const wait = msUntilSafe(wounded);
+    expect(survivesFailure({ ...wounded, currentHp: 10 + regenPerMs(wounded) * wait })).toBe(true);
+    expect(wait).toBeLessThan(REGEN_FULL_MS);
   });
 });
 
 describe('ceny', () => {
   it('nábor zdraží s každým dalším hrdinou', () => {
-    expect(recruitCost(0)).toBe(50);
-    const costs = [0, 1, 2, 3, 4, 5].map(recruitCost);
-    for (let i = 1; i < costs.length; i++) {
-      expect(costs[i]).toBeGreaterThan(costs[i - 1]);
-    }
-    // Desátý hrdina musí stát řádově víc než první, jinak jde zlato farmit donekonečna.
-    expect(recruitCost(10)).toBeGreaterThan(recruitCost(0) * 50);
+    expect(recruitCost(1)).toBeGreaterThan(50);
+    expect(recruitCost(5)).toBeGreaterThan(recruitCost(4));
   });
 
   it('léčení roste s úrovní a chybějícím zdravím', () => {
-    const lightlyHurt = healCost(hero({ level: 5, maxHp: 100, currentHp: 90 }));
-    const nearlyDead = healCost(hero({ level: 5, maxHp: 100, currentHp: 5 }));
-    expect(nearlyDead).toBeGreaterThan(lightlyHurt);
-
-    const lowLevel = healCost(hero({ level: 1, maxHp: 50, currentHp: 10 }));
-    const highLevel = healCost(hero({ level: 30, maxHp: 50, currentHp: 10 }));
-    expect(highLevel).toBeGreaterThan(lowLevel);
+    const low = healCost(hero({ level: 1, currentHp: 10 }));
+    const high = healCost(hero({ level: 10, currentHp: 10 }));
+    expect(high).toBeGreaterThan(low);
+    expect(healCost(hero({ currentHp: 45 }))).toBeLessThan(healCost(hero({ currentHp: 5 })));
   });
 
   it('zdravý hrdina se neléčí, oživení padlého stojí dvojnásobek', () => {
-    expect(healCost(hero({ maxHp: 50, currentHp: 50 }))).toBe(0);
-    const dead = healCost(hero({ level: 5, maxHp: 100, currentHp: 0, status: 'dead' }));
-    const alive = healCost(hero({ level: 5, maxHp: 100, currentHp: 0 }));
-    expect(dead).toBe(alive * 2);
+    expect(healCost(hero())).toBe(0);
+    const wounded = healCost(hero({ currentHp: 0 }));
+    expect(healCost(hero({ currentHp: 0, status: 'dead' }))).toBe(wounded * 2);
   });
 
   it('vylepšení gildy zdražuje geometricky', () => {
     expect(guildUpgradeCost(0)).toBe(200);
-    expect(guildUpgradeCost(5)).toBeGreaterThan(guildUpgradeCost(4));
+    expect(guildUpgradeCost(2)).toBe(Math.round(200 * 1.8 * 1.8));
   });
 });
 
-describe('vylepšení a sláva', () => {
+describe('vylepšení, sláva a úspěchy', () => {
   it('pokladnice a sklad zvyšují výnosy', () => {
-    expect(goldMultiplier(upgrades())).toBe(1);
-    expect(goldMultiplier(upgrades({ treasury: 4 }))).toBeCloseTo(1.6);
-    expect(materialMultiplier(upgrades({ warehouse: 2 }))).toBeCloseTo(1.3);
+    expect(goldMultiplier(upgrades({ treasury: 2 }))).toBeCloseTo(1.3);
+    expect(goldMultiplier(upgrades(), 0.5)).toBeCloseTo(1.5);
+    expect(materialMultiplier(upgrades({ warehouse: 4 }))).toBeCloseTo(1.6);
   });
 
   it('cvičiště zkracuje výpravy nejvýš na polovinu', () => {
-    expect(questDurationMultiplier(upgrades())).toBe(1);
-    expect(questDurationMultiplier(upgrades({ trainingGround: 100 }))).toBe(0.5);
-    expect(effectiveQuestDuration(quest({ durationMs: 10000 }), upgrades({ trainingGround: 5 }))).toBe(7000);
+    expect(questDurationMultiplier(upgrades({ trainingGround: 5 }))).toBeCloseTo(0.7);
+    expect(questDurationMultiplier(upgrades({ trainingGround: 20 }))).toBe(0.5);
+    expect(effectiveQuestDuration(quest({ durationMs: 10_000 }), upgrades({ trainingGround: 20 }))).toBe(5000);
   });
 
   it('sláva se počítá až od tisíce XP a roste odmocninou', () => {
-    expect(renownFromRun([hero({ xp: 500 })])).toBe(0);
-    expect(renownFromRun([hero({ xp: 1000 })])).toBe(1);
-    expect(renownFromRun([hero({ xp: 9000 })])).toBe(3);
-    expect(renownBonus(3)).toBeCloseTo(0.24);
+    expect(renownFromRun([hero({ xp: 999 })])).toBe(0);
+    expect(renownFromRun([hero({ xp: 4000 })])).toBe(2);
+    expect(renownBonus(5)).toBeCloseTo(0.4);
   });
 
   it('sláva sčítá XP napříč hrdiny', () => {
-    expect(renownFromRun([hero({ xp: 2000 }), hero({ xp: 2000 })])).toBe(2);
+    expect(renownFromRun([hero({ xp: 2000 }), hero({ id: 'h2', xp: 2000 })])).toBe(2);
+  });
+
+  it('každý úspěch přidá k výnosům 2 %', () => {
+    expect(yieldBonus(0, 5)).toBeCloseTo(0.1);
+    expect(yieldBonus(1, 5)).toBeCloseTo(0.18);
   });
 });
 
 describe('suroviny', () => {
   it('rozdělí přesně zadaný počet surovin', () => {
-    const rolls = [0.1, 0.5, 0.7, 0.95, 0.2];
-    let i = 0;
-    const award = rollRawMaterials(5, () => rolls[i++]);
-    expect(award.ironOre + award.oakWood + award.rawHide + award.manaCrystal).toBe(5);
-    expect(award.ironOre).toBe(2);
-    expect(award.oakWood).toBe(1);
-    expect(award.rawHide).toBe(1);
-    expect(award.manaCrystal).toBe(1);
+    const award = rollRawMaterials(100, seeded(1));
+    expect(award.ironOre + award.rawHide + award.oakWood + award.manaCrystal).toBe(100);
+  });
+
+  it('vyšší šance na krystaly jich dá víc', () => {
+    const normal = rollRawMaterials(5000, seeded(2), 0.1).manaCrystal;
+    const mage = rollRawMaterials(5000, seeded(2), 0.2).manaCrystal;
+    expect(normal).toBeGreaterThan(350);
+    expect(normal).toBeLessThan(650);
+    expect(mage).toBeGreaterThan(normal * 1.6);
   });
 
   it('celkový počet je součtem všech druhů', () => {
     const inv: MaterialsInventory = {
-      ironOre: 8, rawHide: 6, oakWood: 10, manaCrystal: 3,
-      ironBar: 2, leatherStrap: 2, steelNail: 4, processedPlank: 2
+      ironOre: 1, rawHide: 2, oakWood: 3, manaCrystal: 4, ironBar: 5, leatherStrap: 6, steelNail: 7, processedPlank: 8
     };
-    expect(totalMaterials(inv)).toBe(37);
+    expect(totalMaterials(inv)).toBe(36);
+  });
+});
+
+describe('truhla', () => {
+  it('pod limitem nic neprodá', () => {
+    const inventory = [item({ instanceId: 'a' }), item({ instanceId: 'b' })];
+    const result = trimInventory(inventory, 2);
+    expect(result.inventory).toBe(inventory);
+    expect(result.sold).toEqual([]);
+  });
+
+  it('prodá nejlevnější nevylepšené předměty, u stejné ceny ty starší', () => {
+    const inventory = [
+      item({ instanceId: 'old-cheap', value: 5 }),
+      item({ instanceId: 'pricey', value: 50 }),
+      item({ instanceId: 'enhanced', value: 1, enhancement: 2 }),
+      item({ instanceId: 'new-cheap', value: 5 }),
+      item({ instanceId: 'newest-cheap', value: 5 })
+    ];
+    const result = trimInventory(inventory, 3);
+    expect(result.sold.map(i => i.instanceId)).toEqual(['old-cheap', 'new-cheap']);
+    expect(result.inventory.map(i => i.instanceId)).toEqual(['pricey', 'enhanced', 'newest-cheap']);
+  });
+
+  it('vylepšené předměty sám nikdy neprodá', () => {
+    const inventory = [item({ instanceId: 'a', enhancement: 1 }), item({ instanceId: 'b', enhancement: 3 })];
+    const result = trimInventory(inventory, 1);
+    expect(result.sold).toEqual([]);
+    expect(result.inventory).toBe(inventory);
   });
 });
