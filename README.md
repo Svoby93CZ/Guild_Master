@@ -1,4 +1,4 @@
-# Guild Master
+# Guild Master (https://svoby93cz.github.io/Guild_Master/)
 
 Idle/manažerská RPG hra v češtině. Spravuješ gildu dobrodruhů: najímáš hrdiny,
 vybavuješ je, posíláš na výpravy, zpracováváš suroviny a v kovárně kuješ a
