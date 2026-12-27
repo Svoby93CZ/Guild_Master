@@ -1,300 +1,211 @@
-import React from 'react';
-import { Hero, GameState, InventoryItem } from '../types';
-import { totalXpForLevel, levelProgressPercent } from '../game/rules';
-import { cn } from '../lib/utils';
-import { X, Sword, Shield, Heart, Star, Backpack, Map, Activity, Trophy, Clock, Edit3, BookOpen, Wand2, Check } from 'lucide-react';
 import { useState } from 'react';
+import { BookOpen, Check, Clock, Edit3, Heart, Shield, Sparkles, Sword, Wand2, X } from 'lucide-react';
+import { Hero } from '../types';
+import { useGame } from './GameContext';
+import Modal from './ui/Modal';
+import { HeroAvatar } from './icons';
 import { ItemCard } from './SharedItemCard';
+import { buttonClass, sectionTitleClass } from './ui/styles';
+import { cn } from '../lib/utils';
+import { CLASS_PERKS, heroPower, levelProgressPercent, totalXpForLevel } from '../game/rules';
+import { classLabel, KIND_LABELS } from '../data/labels';
+import { formatNumber, inflect } from '../game/text';
 
-interface Props {
-  hero: Hero;
-  gameState: GameState;
-  onClose: () => void;
-  unequipItem: (heroId: string, slot: 'weapon' | 'armor') => void;
-  updateHeroStory: (heroId: string, story: string) => void;
-}
-
-const HeroClassLabels: Record<string, string> = {
-  warrior: 'Válečník',
-  mage: 'Mág',
-  rogue: 'Tulák'
+const STORIES: Record<Hero['heroClass'], string[]> = {
+  warrior: [
+    'Kdysi bojoval(a) za žold na východních pláních. Meč už prolil příliš mnoho nevinné krve – teď v gildě hledá vykoupení a chrání slabé.',
+    'Přežil(a) pád elitní královské gardy a přísahal(a) pomstu temnému kultu, který ji vyvraždil.',
+    'Zjizvená tvář, málo slov. Raději nechává mluvit zbraň a činy na bojišti.'
+  ],
+  mage: [
+    'Z arkánní univerzity byl(a) vyloučen(a) kvůli nebezpečným pokusům s temnou magií. Teď hledá starobylé artefakty pro tajný výzkum.',
+    'Sepsané svitky změnily chápání elementální magie, ale ultimátní pravda pořád uniká. V gildě hledá odpovědi, které v knihovnách nejsou.',
+    'Mysl napojená na sféru duchů. Rozhovory s neviditelnými bytostmi ostatní v gildě znepokojují.'
+  ],
+  rogue: [
+    'Vyrůstal(a) v sirotčinci ve stínech velkoměsta. Rychle se naučil(a), že přežije jen ten, kdo je rychlejší a chytřejší.',
+    'Kdysi zabíjel(a) za peníze, ale vždy podle vlastního kodexu cti: nikdy nikoho, kdo si to nezaslouží.',
+    'Na zámky a pasti nemá v gildě konkurenci. Prý by ukradl(a) i měsíc z oblohy, kdyby za to někdo dobře zaplatil.'
+  ]
 };
 
-export default function HeroDetailModal({ hero, gameState, onClose, unequipItem, updateHeroStory }: Props) {
-  const nextLevelXp = totalXpForLevel(hero.level + 1);
-  const xpProgress = levelProgressPercent(hero);
+interface Props {
+  heroId: string;
+  onClose: () => void;
+}
 
-  const totalAttack = hero.baseAttack + (hero.equipment.weapon?.attack || 0) + (hero.equipment.armor?.attack || 0);
-  const totalDefense = hero.baseDefense + (hero.equipment.weapon?.defense || 0) + (hero.equipment.armor?.defense || 0);
+export default function HeroDetailModal({ heroId, onClose }: Props) {
+  const { gameState, unequipItem, setHeroStory, setHeroGender } = useGame();
+  const hero = gameState.heroes.find(h => h.id === heroId);
+  const [editing, setEditing] = useState(false);
+  const [story, setStory] = useState(hero?.story ?? '');
+  if (!hero) return null;
 
-  const history = gameState.completedQuests.filter(q => q.heroId === hero.id).sort((a, b) => b.completedAt - a.completedAt);
-  const [isEditingStory, setIsEditingStory] = useState(false);
-  const [storyText, setStoryText] = useState(hero.story || "");
+  const power = heroPower(hero);
+  const perk = CLASS_PERKS[hero.heroClass];
+  const affinity = KIND_LABELS[perk.affinity];
+  const history = (gameState.completedQuests ?? []).filter(q => (q.heroIds ?? [q.heroId]).includes(hero.id));
+  const busy = hero.status === 'questing';
 
-  const handleSaveStory = () => {
-    updateHeroStory(hero.id, storyText.trim());
-    setIsEditingStory(false);
-  };
-
-  const generateRandomStory = () => {
-    const stories = {
-        warrior: [
-            "Bývalý žoldák z východních plání, který hledá vykoupení v řadách naší gildy. Jeho meč už prolil příliš mnoho nevinné krve, nyní ho vede touha chránit slabé.",
-            "Poslední přeživší z elitní královské gardy. Přísahal pomstu temnému kultu, který zničil jeho pány.",
-            "Tento zjizvený válečník toho moc nenamluví. Raději nechává za sebe mluvit svou zbraň a činy na bojišti."
-        ],
-        mage: [
-            "Vyloučený student arkánní univerzity kvůli nebezpečným experimentům s temnou magií. Nyní hledá starobylé artefakty pro svůj tajný výzkum.",
-            "Génius mezi mágy. Sepsal již několik svitků, které změnily chápání elementální magie. Stále však hledá ultimátní pravdu.",
-            "Jeho mysl je napojena na sféru duchů. Často mluví s neviditelnými bytostmi, což ostatní znepokojuje."
-        ],
-        rogue: [
-            "Vyrůstal v sirotčinci ve stínech velkoměsta. Rychle se naučil, že jediný způsob, jak přežít, je být rychlejší a chytřejší než ostatní.",
-            "Bývalý nájemný vrah s vlastním kodexem cti. Nikdy nezabije nikoho, kdo si to nezaslouží.",
-            "Mistr v otevírání zámků a pastí. Tvrdí o sobě, že dokáže ukrást i měsíc z oblohy, kdyby mu za to někdo dobře zaplatil."
-        ]
-    };
-    
-    const classStories = stories[hero.heroClass as keyof typeof stories] || stories.warrior;
-    const randomStory = classStories[Math.floor(Math.random() * classStories.length)];
-    setStoryText(randomStory);
-    updateHeroStory(hero.id, randomStory);
+  const randomStory = () => {
+    const options = STORIES[hero.heroClass] ?? STORIES.warrior;
+    const text = inflect(hero.gender, options[Math.floor(Math.random() * options.length)]);
+    setStory(text);
+    setHeroStory(hero.id, text);
   };
 
   return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-        
-        {/* Header */}
-        <div className="flex items-center justify-between p-4 border-b border-slate-800 bg-slate-900/50">
-          <div className="flex items-center gap-4">
-            <div className="w-16 h-16 bg-slate-800 rounded-xl border-2 border-slate-600 flex items-center justify-center text-3xl">
-              {/* Fallback to emoji if no icon */}
-              {hero.icon === 'flame' ? '🔥' : hero.icon === 'bird' ? '🦅' : hero.icon === 'skull' ? '💀' : '👤'}
+    <Modal
+      title={hero.name}
+      subtitle={`${classLabel(hero.heroClass, hero.gender)} · úroveň ${hero.level}`}
+      icon={<HeroAvatar hero={hero} />}
+      onClose={onClose}
+      size="xl"
+    >
+      <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-5">
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-2">
+            <div>
+              <div className="flex justify-between text-[11px] font-black uppercase mb-1">
+                <span className="text-rose-300 flex items-center gap-1"><Heart size={12} /> Zdraví</span>
+                <span className="text-rose-200">{Math.floor(hero.currentHp)} / {hero.maxHp}</span>
+              </div>
+              <div className="h-2.5 bg-slate-800 rounded-full overflow-hidden">
+                <div className="h-full bg-gradient-to-r from-rose-600 to-emerald-500" style={{ width: `${(hero.currentHp / hero.maxHp) * 100}%` }} />
+              </div>
             </div>
             <div>
-              <h2 className="text-2xl font-black uppercase tracking-wider text-white">{hero.name}</h2>
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-400 uppercase tracking-widest mt-1">
-                <span>{HeroClassLabels[hero.heroClass]}</span>
-                <span>•</span>
-                <span className="text-amber-400">Úroveň {hero.level}</span>
+              <div className="flex justify-between text-[11px] font-black uppercase mb-1">
+                <span className="text-indigo-300 flex items-center gap-1"><Sparkles size={12} /> Zkušenosti</span>
+                <span className="text-indigo-200">{formatNumber(hero.xp)} / {formatNumber(totalXpForLevel(hero.level + 1))}</span>
+              </div>
+              <div className="h-2.5 bg-slate-800 rounded-full overflow-hidden">
+                <div className="h-full bg-gradient-to-r from-indigo-500 to-purple-400" style={{ width: `${levelProgressPercent(hero)}%` }} />
               </div>
             </div>
           </div>
-          <button 
-            onClick={onClose}
-            className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
-          >
-            <X size={24} />
-          </button>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5 text-center">
+              <Sword size={14} className="text-rose-300 mx-auto" />
+              <div className="text-[9px] font-black uppercase text-slate-500 mt-1">Útok</div>
+              <div className="text-lg font-black text-white">{Math.round(power.attack)}</div>
+            </div>
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5 text-center">
+              <Shield size={14} className="text-sky-300 mx-auto" />
+              <div className="text-[9px] font-black uppercase text-slate-500 mt-1">Obrana</div>
+              <div className="text-lg font-black text-white">{Math.round(power.defense)}</div>
+            </div>
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5 text-center">
+              <Wand2 size={14} className="text-amber-300 mx-auto" />
+              <div className="text-[9px] font-black uppercase text-slate-500 mt-1">Síla</div>
+              <div className="text-lg font-black text-white">{Math.round(power.combat)}</div>
+            </div>
+          </div>
+
+          <div className={cn('rounded-xl border p-3 text-xs leading-relaxed', affinity.className)}>
+            <div className="font-black uppercase text-[11px] mb-0.5">{affinity.icon} Výpravy typu {affinity.name.toLowerCase()}: +25 % síly</div>
+            <div className="text-slate-300">{perk.perk}</div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 bg-slate-900/50 border border-slate-800 rounded-xl p-2.5">
+            <span className="text-[11px] font-black uppercase text-slate-400">Oslovení v deníku</span>
+            <div className="flex gap-1">
+              {(['f', 'm'] as const).map(g => (
+                <button
+                  key={g}
+                  onClick={() => setHeroGender(hero.id, g)}
+                  aria-pressed={hero.gender === g}
+                  className={cn('px-3 py-1 rounded-lg text-[11px] font-bold border cursor-pointer', hero.gender === g ? 'bg-amber-500/20 border-amber-500/60 text-amber-200' : 'border-slate-700 text-slate-400 hover:text-slate-200')}
+                >
+                  {g === 'f' ? 'Hrdinka' : 'Hrdina'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <h3 className={cn(sectionTitleClass, 'flex items-center gap-1.5')}><BookOpen size={13} /> Příběh</h3>
+              <div className="flex gap-1">
+                {editing ? (
+                  <>
+                    <button onClick={() => { setHeroStory(hero.id, story.trim()); setEditing(false); }} className={buttonClass('success', 'xs')}><Check size={12} /> Uložit</button>
+                    <button onClick={() => { setStory(hero.story ?? ''); setEditing(false); }} className={buttonClass('ghost', 'xs')}><X size={12} /></button>
+                  </>
+                ) : (
+                  <>
+                    <button onClick={randomStory} className={buttonClass('ghost', 'xs')} title="Vymyslet příběh"><Wand2 size={12} /> Vymyslet</button>
+                    <button onClick={() => setEditing(true)} className={buttonClass('ghost', 'xs')} title="Upravit"><Edit3 size={12} /> Upravit</button>
+                  </>
+                )}
+              </div>
+            </div>
+            {editing ? (
+              <textarea
+                value={story}
+                onChange={e => setStory(e.target.value)}
+                rows={5}
+                maxLength={600}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-sm text-slate-200 focus:outline-none focus:border-amber-500 resize-y"
+                placeholder="Odkud hrdina pochází, co ho žene dál…"
+                autoFocus
+              />
+            ) : (
+              <p className="text-sm text-slate-300 italic bg-slate-900/50 p-3 rounded-lg border border-slate-800 min-h-[4rem] leading-relaxed">
+                {hero.story || <span className="text-slate-600">Příběh zatím nikdo nesepsal.</span>}
+              </p>
+            )}
+          </div>
         </div>
 
-        {/* Content */}
-        <div className="flex-1 overflow-auto p-6 flex flex-col @md:flex-row gap-6">
-          
-          {/* Left Column: Stats & Inventory */}
-          <div className="flex flex-col gap-6 w-full @md:w-1/3">
-            
-            {/* Stats Card */}
-            <div className="bg-slate-800/50 border border-slate-700/50 rounded-xl p-4 space-y-4">
-              <h3 className="text-xs font-black uppercase text-slate-500 tracking-widest flex items-center gap-2">
-                <Activity size={14} /> Statistiky
-              </h3>
-              
-              <div className="space-y-3">
-                <div>
-                  <div className="flex justify-between text-xs font-bold mb-1">
-                    <span className="text-emerald-400">Zdraví (HP)</span>
-                    <span className="text-emerald-400">{hero.currentHp} / {hero.maxHp}</span>
-                  </div>
-                  <div className="h-2 bg-slate-950 rounded-full overflow-hidden">
-                    <div 
-                      className="h-full bg-emerald-500 transition-all"
-                      style={{ width: `${(hero.currentHp / hero.maxHp) * 100}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex justify-between text-xs font-bold mb-1">
-                    <span className="text-blue-400">Zkušenosti (XP)</span>
-                    <span className="text-blue-400">{hero.xp} / {nextLevelXp}</span>
-                  </div>
-                  <div className="h-2 bg-slate-950 rounded-full overflow-hidden">
-                    <div 
-                      className="h-full bg-blue-500 transition-all"
-                      style={{ width: `${xpProgress}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3 pt-2">
-                  <div className="bg-slate-950 p-2 rounded-lg border border-slate-800 flex flex-col items-center">
-                    <Sword size={16} className="text-rose-400 mb-1" />
-                    <span className="text-xs font-black text-slate-400 uppercase">Útok</span>
-                    <span className="text-lg font-black text-white">{totalAttack}</span>
-                  </div>
-                  <div className="bg-slate-950 p-2 rounded-lg border border-slate-800 flex flex-col items-center">
-                    <Shield size={16} className="text-blue-400 mb-1" />
-                    <span className="text-xs font-black text-slate-400 uppercase">Obrana</span>
-                    <span className="text-lg font-black text-white">{totalDefense}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Story */}
-            <div className="bg-slate-800/50 border border-slate-700/50 rounded-xl p-4">
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="text-xs font-black uppercase text-slate-500 tracking-widest flex items-center gap-2">
-                  <BookOpen size={14} /> Příběh hrdiny
-                </h3>
-                <div className="flex gap-2">
-                  {isEditingStory ? (
-                    <button onClick={handleSaveStory} className="text-emerald-400 hover:text-emerald-300 transition-colors" title="Uložit">
-                      <Check size={14} />
-                    </button>
-                  ) : (
-                    <>
-                      <button onClick={generateRandomStory} className="text-blue-400 hover:text-blue-300 transition-colors" title="Generovat náhodný příběh">
-                        <Wand2 size={14} />
-                      </button>
-                      <button onClick={() => setIsEditingStory(true)} className="text-amber-400 hover:text-amber-300 transition-colors" title="Upravit příběh">
-                        <Edit3 size={14} />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-              
-              {isEditingStory ? (
-                <textarea
-                  value={storyText}
-                  onChange={(e) => setStoryText(e.target.value)}
-                  placeholder="Napište příběh hrdiny..."
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-300 focus:outline-none focus:border-amber-500/50 transition-colors min-h-[80px] resize-none"
-                  autoFocus
-                />
-              ) : (
-                <div className="text-xs text-slate-400 italic bg-slate-900/50 p-3 rounded-lg min-h-[80px] border border-slate-800 flex items-center justify-center">
-                  {hero.story ? (
-                    <span className="w-full h-full text-left not-italic text-slate-300 leading-relaxed">{hero.story}</span>
-                  ) : (
-                    "Hrdina zatím nemá žádný příběh..."
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Inventory / Equipment */}
-            <div className="bg-slate-800/50 border border-slate-700/50 rounded-xl p-4">
-              <h3 className="text-xs font-black uppercase text-slate-500 tracking-widest flex items-center gap-2 mb-4">
-                <Backpack size={14} /> Vybavení hrdiny
-              </h3>
-              
-              <div className="space-y-3">
-                <div className="flex flex-col gap-1">
-                  <span className="text-[10px] uppercase font-black tracking-wider text-slate-400">Zbraň</span>
-                  <div className="h-24">
-                    {hero.equipment.weapon ? (
-                      <div className="relative h-full group">
-                        <ItemCard item={hero.equipment.weapon} draggable={false} />
-                        <button 
-                          onClick={() => unequipItem(hero.id, 'weapon')}
-                          className="absolute inset-0 bg-slate-950/80 hidden group-hover:flex items-center justify-center text-xs font-bold uppercase tracking-wider text-white transition-all cursor-pointer rounded-lg backdrop-blur-sm"
-                        >
-                          Sundat
-                        </button>
-                      </div>
+        <div className="flex flex-col gap-4">
+          <div>
+            <h3 className={cn(sectionTitleClass, 'mb-2')}>Výbava</h3>
+            <div className="grid grid-cols-2 gap-2">
+              {(['weapon', 'armor'] as const).map(slot => {
+                const item = hero.equipment[slot];
+                return (
+                  <div key={slot} className="flex flex-col gap-1.5">
+                    <span className="text-[10px] uppercase font-black text-slate-500">{slot === 'weapon' ? 'Zbraň' : 'Zbroj'}</span>
+                    {item ? (
+                      <>
+                        <ItemCard item={item} />
+                        <button disabled={busy} onClick={() => unequipItem(hero.id, slot)} className={buttonClass('ghost', 'xs')}>Sundat do truhly</button>
+                      </>
                     ) : (
-                      <div className="h-full rounded-lg border-2 border-dashed border-slate-700 bg-slate-900/50 flex items-center justify-center text-slate-600">
-                        <Sword size={24} className="opacity-50" />
-                      </div>
+                      <div className="h-14 rounded-lg border-2 border-dashed border-slate-700 flex items-center justify-center text-[10px] uppercase font-black text-slate-600">Prázdné</div>
                     )}
                   </div>
-                </div>
-                
-                <div className="flex flex-col gap-1">
-                  <span className="text-[10px] uppercase font-black tracking-wider text-slate-400">Zbroj</span>
-                  <div className="h-24">
-                    {hero.equipment.armor ? (
-                      <div className="relative h-full group">
-                        <ItemCard item={hero.equipment.armor} draggable={false} />
-                        <button 
-                          onClick={() => unequipItem(hero.id, 'armor')}
-                          className="absolute inset-0 bg-slate-950/80 hidden group-hover:flex items-center justify-center text-xs font-bold uppercase tracking-wider text-white transition-all cursor-pointer rounded-lg backdrop-blur-sm"
-                        >
-                          Sundat
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="h-full rounded-lg border-2 border-dashed border-slate-700 bg-slate-900/50 flex items-center justify-center text-slate-600">
-                        <Shield size={24} className="opacity-50" />
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-          </div>
-
-          {/* Right Column: History */}
-          <div className="flex-1 bg-slate-800/30 border border-slate-700/50 rounded-xl p-4 flex flex-col">
-            <h3 className="text-xs font-black uppercase text-slate-500 tracking-widest flex items-center gap-2 mb-4 shrink-0">
-              <Clock size={14} /> Historie výprav
-            </h3>
-            
-            <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 space-y-3">
-              {history.length > 0 ? (
-                history.map(entry => (
-                  <div key={entry.id} className="bg-slate-900 border border-slate-800 p-3 rounded-lg flex items-start gap-3">
-                    <div className={cn(
-                      "p-2 rounded-lg shrink-0",
-                      entry.success ? "bg-emerald-950/30 text-emerald-400" : "bg-rose-950/30 text-rose-400"
-                    )}>
-                      <Trophy size={16} />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex justify-between items-start mb-1">
-                        <span className="font-bold text-sm text-slate-200 truncate">{entry.questName}</span>
-                        <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                          {new Date(entry.completedAt).toLocaleTimeString()}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-2 text-xs font-bold">
-                        <span className={entry.success ? "text-emerald-500" : "text-rose-500"}>
-                          {entry.success ? 'Úspěch' : 'Neúspěch'}
-                        </span>
-                        {entry.success && (
-                          <>
-                            <span className="text-slate-600">•</span>
-                            <span className="text-blue-400">+{entry.xpEarned} XP</span>
-                            <span className="text-slate-600">•</span>
-                            <span className="text-amber-400">+{entry.goldEarned}g</span>
-                          </>
-                        )}
-                        {entry.lootItem && (
-                          <>
-                            <span className="text-slate-600">•</span>
-                            <span className="text-purple-400">Nalezeno: {entry.lootItem.name}</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <div className="h-full flex flex-col items-center justify-center text-slate-500 opacity-50 space-y-2">
-                  <Map size={32} />
-                  <p className="text-xs font-bold uppercase tracking-wider">Zatím žádné výpravy</p>
-                </div>
-              )}
+                );
+              })}
             </div>
           </div>
 
+          <div className="flex-1 min-h-0">
+            <h3 className={cn(sectionTitleClass, 'mb-2 flex items-center gap-1.5')}><Clock size={13} /> Poslední výpravy</h3>
+            {history.length === 0 ? (
+              <p className="text-xs text-slate-600 italic">Zatím žádné výpravy.</p>
+            ) : (
+              <ol className="flex flex-col gap-1.5 max-h-80 overflow-y-auto custom-scrollbar pr-1">
+                {history.map(entry => (
+                  <li key={entry.id} className={cn('text-[11px] p-2 rounded-lg border flex flex-col gap-0.5', entry.success ? 'border-emerald-900/40 bg-emerald-950/10' : 'border-rose-900/40 bg-rose-950/10')}>
+                    <div className="flex justify-between gap-2 font-bold">
+                      <span className="text-slate-200 truncate">{entry.success ? '✓' : '✗'} {entry.questName}</span>
+                      <span className="text-slate-500 font-mono shrink-0">{new Date(entry.completedAt).toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' })}</span>
+                    </div>
+                    {entry.success && (
+                      <div className="text-slate-400 font-mono">
+                        +{formatNumber(entry.xpEarned)} XP · +{formatNumber(entry.goldEarned)} g{entry.lootItem ? ` · ${entry.lootItem.name}` : ''}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

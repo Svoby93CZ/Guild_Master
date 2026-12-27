@@ -1,20 +1,29 @@
 import React from 'react';
-import { InventoryItem } from '../types';
 
-export const useDragAndDrop = () => {
-  const onDragStart = (e: React.DragEvent, itemInstanceId: string, source: 'inventory' | 'hero', heroId?: string) => {
-    e.dataTransfer.setData('itemInstanceId', itemInstanceId);
-    e.dataTransfer.setData('source', source);
-    if (heroId) {
-      e.dataTransfer.setData('heroId', heroId);
-    }
-    e.dataTransfer.effectAllowed = 'move';
-  };
+/** Odkud se předmět táhne – z truhly, nebo ze slotu hrdiny. */
+export type DragSource = { from: 'inventory'; itemId: string } | { from: 'hero'; itemId: string; heroId: string; slot: 'weapon' | 'armor' };
 
-  const onDragOver = (e: React.DragEvent) => {
+const MIME = 'application/x-guild-item';
+
+/** Táhnutí předmětů myší mezi truhlou a hrdiny (na dotyku slouží tlačítka). */
+export const startItemDrag = (e: React.DragEvent, source: DragSource) => {
+  e.dataTransfer.setData(MIME, JSON.stringify(source));
+  e.dataTransfer.setData('text/plain', source.itemId);
+  e.dataTransfer.effectAllowed = 'move';
+};
+
+export const readItemDrag = (e: React.DragEvent): DragSource | null => {
+  try {
+    const raw = e.dataTransfer.getData(MIME);
+    return raw ? (JSON.parse(raw) as DragSource) : null;
+  } catch {
+    return null;
+  }
+};
+
+export const allowItemDrop = (e: React.DragEvent) => {
+  if (e.dataTransfer.types.includes(MIME)) {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-  };
-
-  return { onDragStart, onDragOver };
+  }
 };

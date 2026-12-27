@@ -1,649 +1,276 @@
-import React, { useState, useMemo } from 'react';
-import { InventoryItem, ItemRarity, GameState, MaterialsInventory } from '../types';
+import React, { useMemo, useState } from 'react';
+import { ArrowUp, Backpack, Coins, FlaskConical, Hammer, PackageOpen, Shield, Sword, TrendingUp } from 'lucide-react';
+import { InventoryItem, ItemRarity } from '../types';
+import { useGame } from './GameContext';
+import { useFeedback } from './ui/Feedback';
+import Modal from './ui/Modal';
+import { ItemCard, RarityText } from './SharedItemCard';
+import { HeroAvatar } from './icons';
+import { buttonClass, panelClass, sectionTitleClass, tabClass } from './ui/styles';
 import { cn } from '../lib/utils';
-import { totalMaterials } from '../hooks/useGameEngine';
-import { 
-  Sword, 
-  Shield, 
-  Pickaxe, 
-  Coins, 
-  Search, 
-  ArrowUpDown, 
-  Grid, 
-  List, 
-  Trash2, 
-  Sparkles, 
-  Info,
-  Gem,
-  Hammer,
-  Filter,
-  X,
-  ShieldAlert
-} from 'lucide-react';
+import { allowItemDrop, readItemDrag, startItemDrag } from '../hooks/useDragAndDrop';
+import { surplusItems } from '../game/actions';
+import { INVENTORY_LIMIT, itemPower, itemValue, enhancementOf } from '../game/rules';
+import { MATERIALS, MATERIAL_KEYS, POTIONS, RARITIES, RARITY_LABELS, RARITY_WEIGHT, classLabel } from '../data/labels';
+import { formatNumber } from '../game/text';
+import { PotionId } from '../types';
 
-interface Props {
-  gameState: GameState;
-  sellItem: (itemInstanceId: string) => void;
-  onDragStart: (e: React.DragEvent, id: string, source: 'inventory' | 'hero', heroId?: string) => void;
-  onDragOver: (e: React.DragEvent) => void;
-  handleInventoryDrop: (e: React.DragEvent) => void;
-  ItemCard: React.ComponentType<{
-    item: InventoryItem;
-    draggable?: boolean;
-    onDragStart?: (e: React.DragEvent) => void;
-  }>;
-  equipItem?: (heroId: string, itemInstanceId: string, slot: 'weapon' | 'armor') => void;
-}
+type TypeFilter = 'all' | 'weapon' | 'armor';
+type SortKey = 'power' | 'value' | 'rarity' | 'newest';
 
-const HeroClassLabels: Record<string, string> = {
-  warrior: 'Válečník',
-  mage: 'Mág',
-  rogue: 'Tulák'
+const SORTS: Record<SortKey, { label: string; compare: (a: InventoryItem, b: InventoryItem) => number }> = {
+  power: { label: 'Síla', compare: (a, b) => itemPower(b) - itemPower(a) },
+  value: { label: 'Cena', compare: (a, b) => itemValue(b) - itemValue(a) },
+  rarity: { label: 'Rarita', compare: (a, b) => RARITY_WEIGHT[b.rarity] - RARITY_WEIGHT[a.rarity] || itemPower(b) - itemPower(a) },
+  newest: { label: 'Nové', compare: () => 0 }
 };
 
-type TabType = 'all' | 'weapons' | 'armor' | 'materials';
-type SortKey = 'name' | 'value' | 'rarity' | 'attack' | 'defense' | 'type';
-type SortOrder = 'asc' | 'desc';
-
-const RarityLabels: Record<ItemRarity, string> = {
-  common: 'Běžné',
-  uncommon: 'Neobvyklé',
-  rare: 'Vzácné',
-  epic: 'Epické',
-  legendary: 'Legendární'
-};
-
-const RarityColors: Record<ItemRarity, string> = {
-  common: 'text-slate-400 border-slate-700 bg-slate-900',
-  uncommon: 'text-emerald-400 border-emerald-900 bg-emerald-950/20',
-  rare: 'text-blue-400 border-blue-900 bg-blue-950/20',
-  epic: 'text-purple-400 border-purple-900 bg-purple-950/20',
-  legendary: 'text-amber-400 border-amber-900 bg-amber-950/20 shadow-[0_0_10px_rgba(245,158,11,0.15)]'
-};
-
-const RarityWeight: Record<ItemRarity, number> = {
-  common: 1,
-  uncommon: 2,
-  rare: 3,
-  epic: 4,
-  legendary: 5
-};
-
-/**
- * Popis surovin pro záložku "Suroviny". Klíče odpovídají `MaterialsInventory`,
- * takže se v truhle zobrazují stejná čísla, jaká utrácí kovárna.
- */
-const MATERIAL_INFO: Array<{
-  key: keyof MaterialsInventory;
-  name: string;
-  description: string;
-  icon: React.ElementType;
-  iconClass: string;
-  valueClass: string;
-}> = [
-  { key: 'ironOre', name: 'Železná ruda', description: 'Surovina kovářů pro tavbu prutů a hřebíků.', icon: Pickaxe, iconClass: 'bg-slate-950/40 border-slate-700/40 text-slate-300', valueClass: 'text-slate-300' },
-  { key: 'rawHide', name: 'Surová kůže', description: 'Stažená kůže ze zvěře, základ pro řemení a pásky.', icon: Shield, iconClass: 'bg-amber-950/30 border-amber-900/40 text-amber-600', valueClass: 'text-amber-600' },
-  { key: 'oakWood', name: 'Dubové dřevo', description: 'Tvrdé dřevo na násady, štíty a prkna.', icon: Hammer, iconClass: 'bg-amber-950/30 border-amber-900/40 text-amber-500', valueClass: 'text-amber-400' },
-  { key: 'manaCrystal', name: 'Magický krystal', description: 'Koncentrovaná magie k očarování předmětů.', icon: Gem, iconClass: 'bg-blue-950/30 border-blue-900/40 text-blue-400', valueClass: 'text-blue-400' },
-  { key: 'ironBar', name: 'Železný prut', description: 'Tavený ingot – polotovar pro čepele a výztuhy.', icon: Sword, iconClass: 'bg-slate-950/40 border-slate-700/40 text-slate-200', valueClass: 'text-slate-200' },
-  { key: 'leatherStrap', name: 'Kožený pásek', description: 'Zpracovaný pruh kůže na rukojeti a řemení.', icon: Shield, iconClass: 'bg-amber-950/30 border-amber-900/40 text-amber-400', valueClass: 'text-amber-300' },
-  { key: 'steelNail', name: 'Ocelový hřebík', description: 'Drobné spoje pro pláty, štíty a zbroje.', icon: Sparkles, iconClass: 'bg-slate-950/40 border-slate-700/40 text-slate-400', valueClass: 'text-slate-300' },
-  { key: 'processedPlank', name: 'Zpracované prkno', description: 'Ohoblované dubové prkno pro štíty a násady.', icon: Hammer, iconClass: 'bg-emerald-950/30 border-emerald-900/40 text-emerald-400', valueClass: 'text-emerald-400' }
-];
-
-export default function GuildInventory({ 
-  gameState, 
-  sellItem, 
-  onDragStart, 
-  onDragOver, 
-  handleInventoryDrop,
-  ItemCard,
-  equipItem
-}: Props) {
-  const [activeTab, setActiveTab] = useState<TabType>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [rarityFilter, setRarityFilter] = useState<ItemRarity | 'all'>('all');
-  const [sortBy, setSortBy] = useState<SortKey>('rarity');
-  const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [equippingItemId, setEquippingItemId] = useState<string | null>(null);
-
-  const materialCount = useMemo(
-    () => totalMaterials(gameState.materialsInventory),
-    [gameState.materialsInventory]
-  );
-
-  // Filter items
-  const filteredItems = useMemo(() => {
-    return gameState.inventory.filter(item => {
-      // Tab filter
-      if (activeTab === 'weapons' && item.type !== 'weapon') return false;
-      if (activeTab === 'armor' && item.type !== 'armor') return false;
-      
-      // Search filter
-      if (searchQuery.trim() !== '') {
-        const query = searchQuery.toLowerCase();
-        const matchesName = item.name.toLowerCase().includes(query);
-        const matchesType = (item.type === 'weapon' ? 'zbraň' : 'zbroj').includes(query);
-        const matchesRarity = RarityLabels[item.rarity].toLowerCase().includes(query);
-        if (!matchesName && !matchesType && !matchesRarity) return false;
-      }
-
-      // Rarity filter
-      if (rarityFilter !== 'all' && item.rarity !== rarityFilter) return false;
-
-      return true;
-    });
-  }, [gameState.inventory, activeTab, searchQuery, rarityFilter]);
-
-  // Sort items
-  const sortedItems = useMemo(() => {
-    return [...filteredItems].sort((a, b) => {
-      let comparison = 0;
-      if (sortBy === 'name') {
-        comparison = a.name.localeCompare(b.name);
-      } else if (sortBy === 'value') {
-        comparison = a.value - b.value;
-      } else if (sortBy === 'rarity') {
-        comparison = RarityWeight[a.rarity] - RarityWeight[b.rarity];
-      } else if (sortBy === 'attack') {
-        comparison = a.attack - b.attack;
-      } else if (sortBy === 'defense') {
-        comparison = a.defense - b.defense;
-      } else if (sortBy === 'type') {
-        comparison = a.type.localeCompare(b.type);
-      }
-
-      return sortOrder === 'asc' ? comparison : -comparison;
-    });
-  }, [filteredItems, sortBy, sortOrder]);
-
-  const handleSort = (key: SortKey) => {
-    if (sortBy === key) {
-      setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc');
-    } else {
-      setSortBy(key);
-      setSortOrder('desc');
-    }
-  };
-
-  // Bulk sell common items
-  const commonItemsCount = useMemo(() => {
-    return gameState.inventory.filter(i => i.rarity === 'common').length;
-  }, [gameState.inventory]);
-
-  const handleBulkSellCommon = () => {
-    const commons = gameState.inventory.filter(i => i.rarity === 'common');
-    if (commons.length === 0) return;
-    if (window.confirm(`Opravdu chcete prodat všechny běžné předměty (${commons.length} ks)?`)) {
-      commons.forEach(item => {
-        sellItem(item.instanceId);
-      });
-    }
-  };
-
-  const totalValue = useMemo(() => {
-    return gameState.inventory.reduce((sum, item) => sum + item.value, 0);
-  }, [gameState.inventory]);
+function ItemActions({ item, onClose, onEnhance }: { item: InventoryItem; onClose: () => void; onEnhance: (itemId: string) => void }) {
+  const { gameState, equipItem, sellItems } = useGame();
+  const candidates = gameState.heroes
+    .map(hero => {
+      const current = hero.equipment[item.type];
+      return { hero, current, delta: Math.round(itemPower(item) - (current ? itemPower(current) : 0)) };
+    })
+    .sort((a, b) => b.delta - a.delta);
 
   return (
-    <div className="gothic-panel rounded-xl p-5 flex flex-col h-full overflow-hidden">
-      {/* Header and Quick Stats */}
-      <div className="flex flex-col @md:flex-row @md:items-center justify-between gap-3 border-b border-slate-800 pb-4 mb-4 shrink-0">
-        <div>
-          <h2 className="text-[15px] font-gothic font-bold uppercase text-amber-200 drop-shadow-md tracking-widest flex items-center gap-2">
-            <Gem size={16} className="text-amber-500 animate-pulse" /> Sklad a Suroviny Gildy
-          </h2>
-          <p className="text-[10px] text-slate-500 font-bold mt-1 uppercase">
-            Správa veškerého bohatství, zbraní a magických zásob vaší gildy.
-          </p>
-        </div>
-        
-        {/* Quick info badges */}
-        <div className="flex gap-2 text-xs font-mono font-bold">
-          <div className="bg-slate-900/80 border border-slate-700 px-3 py-1.5 rounded-lg flex items-center gap-1.5 text-amber-400">
-            <Coins size={14} className="text-amber-500" />
-            <span>{gameState.gold}g</span>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-700 px-3 py-1.5 rounded-lg flex items-center gap-1.5 text-blue-400">
-            <Pickaxe size={14} className="text-blue-500" />
-            <span>{materialCount} ks</span>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-700 px-3 py-1.5 rounded-lg flex items-center gap-1.5 text-slate-300">
-            <Info size={14} className="text-slate-400" />
-            <span>Hodnota: {totalValue}g</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Tabs & Controls */}
-      <div className="flex flex-col gap-3 shrink-0 mb-4">
-        {/* Category Tabs */}
-        <div className="flex border-b border-slate-800 gap-1 overflow-x-auto custom-scrollbar">
-          <button
-            onClick={() => setActiveTab('all')}
-            className={cn(
-              "px-4 py-2 text-[13px] font-gothic font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer whitespace-nowrap",
-              activeTab === 'all' 
-                ? "text-amber-400 border-amber-400" 
-                : "text-slate-500 border-transparent hover:text-slate-300"
-            )}
-          >
-            Vše ({gameState.inventory.length})
+    <Modal
+      title={item.name + (enhancementOf(item) > 0 ? ` +${enhancementOf(item)}` : '')}
+      subtitle={<span className={RarityText[item.rarity]}>{RARITY_LABELS[item.rarity]}{item.itemLevel ? ` · úroveň ${item.itemLevel}` : ''} · {item.type === 'weapon' ? 'zbraň' : 'zbroj'}</span>}
+      icon={item.type === 'weapon' ? <Sword className="text-rose-300" /> : <Shield className="text-sky-300" />}
+      onClose={onClose}
+      footer={
+        <div className="grid grid-cols-2 gap-2">
+          <button onClick={() => { onEnhance(item.instanceId); onClose(); }} className={buttonClass('secondary', 'md')}>
+            <TrendingUp size={14} /> Vylepšit
           </button>
-          <button
-            onClick={() => setActiveTab('weapons')}
-            className={cn(
-              "px-4 py-2 text-[13px] font-gothic font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap",
-              activeTab === 'weapons' 
-                ? "text-amber-400 border-amber-400" 
-                : "text-slate-500 border-transparent hover:text-slate-300"
-            )}
-          >
-            <Sword size={12} /> Zbraně ({gameState.inventory.filter(i => i.type === 'weapon').length})
-          </button>
-          <button
-            onClick={() => setActiveTab('armor')}
-            className={cn(
-              "px-4 py-2 text-[13px] font-gothic font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap",
-              activeTab === 'armor' 
-                ? "text-amber-400 border-amber-400" 
-                : "text-slate-500 border-transparent hover:text-slate-300"
-            )}
-          >
-            <Shield size={12} /> Zbroj ({gameState.inventory.filter(i => i.type === 'armor').length})
-          </button>
-          <button
-            onClick={() => setActiveTab('materials')}
-            className={cn(
-              "px-4 py-2 text-[13px] font-gothic font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap",
-              activeTab === 'materials' 
-                ? "text-amber-400 border-amber-400" 
-                : "text-slate-500 border-transparent hover:text-slate-300"
-            )}
-          >
-            <Pickaxe size={12} /> Suroviny ({materialCount})
+          <button onClick={() => { sellItems([item.instanceId]); onClose(); }} className={buttonClass('danger', 'md')}>
+            <Coins size={14} /> Prodat za {formatNumber(itemValue(item))} g
           </button>
         </div>
-
-        {/* Filters and search (hidden for materials tab) */}
-        {activeTab !== 'materials' && (
-          <div className="flex flex-col @sm:flex-row gap-2">
-            {/* Search */}
-            <div className="relative flex-1">
-              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-              <input
-                type="text"
-                placeholder="Hledat předmět, raritu, typ..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-700/80 rounded-xl pl-9 pr-4 py-2 text-xs font-bold text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-all"
-              />
-            </div>
-
-            {/* Rarity filter */}
-            <div className="flex gap-2">
-              <div className="relative flex items-center">
-                <Filter size={12} className="absolute left-2.5 text-slate-500" />
-                <select
-                  value={rarityFilter}
-                  onChange={(e) => setRarityFilter(e.target.value as ItemRarity | 'all')}
-                  className="bg-slate-900 border border-slate-700/80 rounded-xl pl-8 pr-2 py-2 text-[11px] font-bold text-white focus:outline-none focus:border-amber-500 transition-all cursor-pointer appearance-none"
-                >
-                  <option value="all">Všechny rarity</option>
-                  <option value="common">Běžné</option>
-                  <option value="uncommon">Neobvyklé</option>
-                  <option value="rare">Vzácné</option>
-                  <option value="epic">Epické</option>
-                  <option value="legendary">Legendární</option>
-                </select>
-              </div>
-
-              {/* Smart Sort */}
-              <div className="flex border border-slate-700/80 bg-slate-900 rounded-xl p-1 shrink-0 items-center">
-                <button
-                  onClick={() => {
-                     if (sortBy === 'rarity') {
-                       setSortBy('type');
-                       setSortOrder('asc');
-                     } else {
-                       setSortBy('rarity');
-                       setSortOrder('desc');
-                     }
-                  }}
-                  className="px-2 rounded cursor-pointer transition-colors text-[10px] font-black uppercase text-indigo-400 hover:text-indigo-300 flex items-center gap-1"
-                  title="Chytré řazení (Rarita / Typ)"
-                >
-                  <Sparkles size={12} /> Chytré řazení
-                </button>
-              </div>
-              
-              {/* Quick Sell */}
-              {commonItemsCount > 0 && (
-                <div className="flex border border-slate-700/80 bg-slate-900 rounded-xl p-1 shrink-0 items-center">
-                  <button
-                    onClick={handleBulkSellCommon}
-                    className="px-2 rounded cursor-pointer transition-colors text-[10px] font-black uppercase text-amber-500 hover:text-amber-400 flex items-center gap-1"
-                    title={`Prodat nepotřebné běžné předměty (${commonItemsCount} ks)`}
-                  >
-                    <Coins size={12} /> Rychlý prodej
-                  </button>
-                </div>
-              )}
-              {/* View mode toggle */}
-              <div className="flex border border-slate-700/80 bg-slate-900 rounded-xl p-1 shrink-0">
-                <button
-                  onClick={() => setViewMode('grid')}
-                  className={cn(
-                    "p-1 rounded cursor-pointer transition-colors",
-                    viewMode === 'grid' ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400 hover:text-slate-200"
-                  )}
-                  title="Mřížka"
-                >
-                  <Grid size={14} />
-                </button>
-                <button
-                  onClick={() => setViewMode('list')}
-                  className={cn(
-                    "p-1 rounded cursor-pointer transition-colors",
-                    viewMode === 'list' ? "bg-amber-500 text-slate-950 font-black" : "text-slate-400 hover:text-slate-200"
-                  )}
-                  title="Seznam"
-                >
-                  <List size={14} />
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Sorting header controls (hidden for materials tab) */}
-        {activeTab !== 'materials' && sortedItems.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 bg-slate-950/20 px-3 py-1.5 rounded-lg border border-slate-800/80 text-[10px] font-black uppercase tracking-wider text-slate-400 shrink-0">
-            <span className="flex items-center gap-1 text-[9px]"><ArrowUpDown size={10} /> Seřadit dle:</span>
-            <button 
-              onClick={() => handleSort('rarity')}
-              className={cn("px-2 py-0.5 rounded cursor-pointer hover:bg-slate-800", sortBy === 'rarity' ? "bg-slate-800 text-amber-400" : "text-slate-400")}
-            >
-              Rarity
-            </button>
-            <button 
-              onClick={() => handleSort('value')}
-              className={cn("px-2 py-0.5 rounded cursor-pointer hover:bg-slate-800", sortBy === 'value' ? "bg-slate-800 text-amber-400" : "text-slate-400")}
-            >
-              Ceny
-            </button>
-            <button 
-              onClick={() => handleSort('name')}
-              className={cn("px-2 py-0.5 rounded cursor-pointer hover:bg-slate-800", sortBy === 'name' ? "bg-slate-800 text-amber-400" : "text-slate-400")}
-            >
-              Název
-            </button>
-            <button 
-              onClick={() => handleSort('attack')}
-              className={cn("px-2 py-0.5 rounded cursor-pointer hover:bg-slate-800", sortBy === 'attack' ? "bg-slate-800 text-amber-400" : "text-slate-400")}
-            >
-              Útok
-            </button>
-            <button 
-              onClick={() => handleSort('defense')}
-              className={cn("px-2 py-0.5 rounded cursor-pointer hover:bg-slate-800", sortBy === 'defense' ? "bg-slate-800 text-amber-400" : "text-slate-400")}
-            >
-              Obrana
-            </button>
-
-            {/* Quick action: Bulk Sell */}
-            {commonItemsCount > 0 && (
+      }
+    >
+      <div className="w-full max-w-xs mx-auto mb-4"><ItemCard item={item} /></div>
+      <h3 className={cn(sectionTitleClass, 'mb-2')}>Nasadit hrdinovi</h3>
+      <ul className="flex flex-col gap-2">
+        {candidates.map(({ hero, current, delta }) => {
+          const busy = hero.status === 'questing';
+          return (
+            <li key={hero.id}>
               <button
-                onClick={handleBulkSellCommon}
-                className="ml-auto text-[9px] bg-rose-500/10 border border-rose-500/20 text-rose-400 px-2 py-0.5 rounded hover:bg-rose-500/20 cursor-pointer flex items-center gap-1 font-black"
+                disabled={busy}
+                onClick={() => { equipItem(hero.id, item.instanceId); onClose(); }}
+                className="w-full flex items-center gap-3 p-2.5 rounded-xl border bg-slate-900/50 border-slate-800 hover:border-amber-500/50 text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                <Trash2 size={10} /> Prodat běžné ({commonItemsCount} ks)
+                <HeroAvatar hero={hero} size="sm" />
+                <div className="flex-1 min-w-0">
+                  <div className="font-bold text-sm text-white truncate">{hero.name}</div>
+                  <div className="text-[10px] uppercase font-bold text-slate-500 truncate">
+                    {classLabel(hero.heroClass, hero.gender)} · nyní {current ? current.name : 'nic'}{busy ? ' · na výpravě' : ''}
+                  </div>
+                </div>
+                <span className={cn('text-xs font-black font-mono', delta > 0 ? 'text-emerald-300' : delta < 0 ? 'text-rose-300' : 'text-slate-500')}>
+                  {delta > 0 ? `+${delta}` : delta}
+                </span>
               </button>
-            )}
-          </div>
+            </li>
+          );
+        })}
+      </ul>
+    </Modal>
+  );
+}
+
+function Equipment({ onEnhance }: { onEnhance: (itemId: string) => void }) {
+  const { gameState, sellItems, unequipItem } = useGame();
+  const { confirm } = useFeedback();
+  const [type, setType] = useState<TypeFilter>('all');
+  const [sort, setSort] = useState<SortKey>('power');
+  const [rarity, setRarity] = useState<ItemRarity | 'all'>('all');
+  const [openItemId, setOpenItemId] = useState<string | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+
+  const items = useMemo(() => {
+    const list = gameState.inventory.filter(i => (type === 'all' || i.type === type) && (rarity === 'all' || i.rarity === rarity));
+    // Truhla je řazená od nejstarších, „nové“ tedy obráceně.
+    return sort === 'newest' ? [...list].reverse() : [...list].sort(SORTS[sort].compare);
+  }, [gameState.inventory, type, rarity, sort]);
+
+  const useless = useMemo(() => surplusItems(gameState.inventory, gameState.heroes), [gameState.inventory, gameState.heroes]);
+  const uselessValue = useless.reduce((sum, i) => sum + itemValue(i), 0);
+  const openItem = gameState.inventory.find(i => i.instanceId === openItemId) ?? null;
+
+  const sellUseless = async () => {
+    const ok = await confirm({
+      title: 'Prodat nepotřebné předměty?',
+      message: `Prodá se ${useless.length} předmětů, na které už žádný hrdina nezbude – každý si nechá to nejlepší, co má nebo co leží v truhle. Vylepšené předměty zůstávají. Dostanete ${formatNumber(uselessValue)} zlata.`,
+      confirmLabel: `Prodat (${formatNumber(uselessValue)} g)`
+    });
+    if (ok) sellItems(useless.map(i => i.instanceId));
+  };
+
+  const sellFiltered = async () => {
+    const value = items.reduce((sum, i) => sum + itemValue(i), 0);
+    const ok = await confirm({
+      title: 'Prodat vyfiltrované předměty?',
+      message: `Prodá se všech ${items.length} právě zobrazených předmětů za ${formatNumber(value)} zlata.`,
+      confirmLabel: `Prodat (${formatNumber(value)} g)`,
+      danger: true
+    });
+    if (ok) sellItems(items.map(i => i.instanceId));
+  };
+
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDropActive(false);
+    const source = readItemDrag(e);
+    if (source?.from === 'hero') unequipItem(source.heroId, source.slot);
+  };
+
+  return (
+    <div
+      className={cn('flex flex-col gap-3 min-h-full rounded-xl transition-colors', dropActive && 'bg-emerald-950/20 outline-2 outline-dashed outline-emerald-500/50')}
+      onDragOver={e => { allowItemDrop(e); setDropActive(true); }}
+      onDragLeave={() => setDropActive(false)}
+      onDrop={onDrop}
+    >
+      <div className="flex flex-wrap gap-2 items-center">
+        <div className="flex gap-1 bg-slate-950/50 p-1 rounded-lg border border-slate-800">
+          <button onClick={() => setType('all')} className={tabClass(type === 'all', 'py-1')}>Vše</button>
+          <button onClick={() => setType('weapon')} className={tabClass(type === 'weapon', 'py-1')}><Sword size={12} /> Zbraně</button>
+          <button onClick={() => setType('armor')} className={tabClass(type === 'armor', 'py-1')}><Shield size={12} /> Zbroje</button>
+        </div>
+        <select
+          value={rarity}
+          onChange={e => setRarity(e.target.value as ItemRarity | 'all')}
+          className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] font-bold text-slate-200"
+          aria-label="Rarita"
+        >
+          <option value="all">Všechny rarity</option>
+          {RARITIES.map(r => <option key={r} value={r}>{RARITY_LABELS[r]}</option>)}
+        </select>
+        <select
+          value={sort}
+          onChange={e => setSort(e.target.value as SortKey)}
+          className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] font-bold text-slate-200"
+          aria-label="Řazení"
+        >
+          {(Object.keys(SORTS) as SortKey[]).map(k => <option key={k} value={k}>Řadit: {SORTS[k].label}</option>)}
+        </select>
+      </div>
+
+      {gameState.inventory.length >= INVENTORY_LIMIT && (
+        <p className="text-[11px] text-amber-200 bg-amber-950/30 border border-amber-500/30 rounded-lg px-3 py-2">
+          🎒 Truhla je plná ({INVENTORY_LIMIT} předmětů). Nová kořist teď vytlačí nejlevnější nevylepšený předmět – ten se sám prodá.
+        </p>
+      )}
+
+      <div className="flex flex-wrap gap-2">
+        <button onClick={sellUseless} disabled={useless.length === 0} className={buttonClass('secondary', 'sm')}>
+          <Coins size={12} className="text-amber-300" /> Prodat nepotřebné ({useless.length})
+        </button>
+        {(type !== 'all' || rarity !== 'all') && items.length > 0 && (
+          <button onClick={sellFiltered} className={buttonClass('ghost', 'sm')}>Prodat zobrazené ({items.length})</button>
         )}
       </div>
 
-      {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto custom-scrollbar">
-        {activeTab === 'materials' ? (
-          /* Materials View */
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 @sm:grid-cols-2 gap-4">
-              {MATERIAL_INFO.map(({ key, name, description, icon: Icon, iconClass, valueClass }) => (
-                <div key={key} className="bg-slate-900/60 border border-slate-700/60 p-4 rounded-xl flex gap-4 items-center">
-                  <div className={cn("w-12 h-12 rounded-lg border flex items-center justify-center shrink-0", iconClass)}>
-                    <Icon size={24} />
-                  </div>
-                  <div>
-                    <h4 className="font-black text-xs text-white uppercase">{name}</h4>
-                    <p className="text-[10px] text-slate-400 font-medium">{description}</p>
-                    <p className={cn("text-lg font-mono font-black mt-1", valueClass)}>
-                      {gameState.materialsInventory[key]} ks
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="bg-slate-950/40 p-4 rounded-xl border border-slate-800 text-xs text-slate-400 leading-relaxed flex gap-3">
-              <Info size={16} className="text-amber-500 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold text-white">Suroviny jsou uloženy společně v truhle gildy.</span> S přibývajícím množstvím vylepšujících surovin získávají vaši hrdinové lepší vyhlídky na kování a vaření budoucích bájných lektvarů a předmětů. Suroviny získáváte primárně jako odměnu za plnění nebezpečných výprav na tabuli úkolů.
-              </div>
-            </div>
-          </div>
-        ) : (
-          /* Items List / Grid View */
-          <>
-            {sortedItems.length === 0 ? (
-              <div className="text-center text-slate-600 text-xs py-16 italic flex flex-col items-center justify-center gap-2">
-                <Sword size={32} className="text-slate-700 animate-bounce" />
-                <span>Nebyly nalezeny žádné předměty odpovídající filtrům.</span>
-                <span className="text-[10px]">Vysílejte hrdiny na úkoly, abyste získali vzácnou kořist!</span>
-              </div>
-            ) : viewMode === 'grid' ? (
-              /* Grid Layout */
-              <div 
-                className="grid grid-cols-4 @sm:grid-cols-6 @md:grid-cols-8 gap-3 content-start pb-4"
-                onDragOver={onDragOver}
-                onDrop={handleInventoryDrop}
-              >
-                {sortedItems.map(item => (
-                  <div key={item.instanceId} className="group relative aspect-square">
-                    <ItemCard 
-                      item={item} 
-                      onDragStart={(e) => onDragStart(e, item.instanceId, 'inventory')}
-                    />
-                    <button
-                      onClick={() => sellItem(item.instanceId)}
-                      className="absolute -top-2 -right-2 bg-rose-500 text-white font-black text-[9px] w-6 h-6 rounded-full flex items-center justify-center shadow-md opacity-0 touch-visible group-hover:opacity-100 transition-opacity hover:bg-rose-600 active:scale-95 z-20 cursor-pointer"
-                      title={`Prodat za ${item.value}g`}
-                    >
-                      <Trash2 size={10} />
-                    </button>
-                    {equipItem && (
-                      <button
-                        onClick={() => setEquippingItemId(item.instanceId)}
-                        className="absolute bottom-1 left-1/2 -translate-x-1/2 bg-indigo-600 hover:bg-indigo-500 text-white font-black text-[8px] px-2 py-0.5 rounded shadow-[0_2px_0_#4f46e5] opacity-0 touch-visible group-hover:opacity-100 transition-opacity active:translate-y-0.5 active:shadow-none z-20 cursor-pointer uppercase tracking-wider whitespace-nowrap"
-                        title="Nasadit hrdinovi"
-                      >
-                        Nasadit
-                      </button>
-                    )}
-                  </div>
-                ))}
-                {/* Empty slots placeholders up to 16 */}
-                {gameState.inventory.length < 16 && Array.from({ length: Math.max(0, 16 - sortedItems.length) }).map((_, i) => (
-                  <div key={`empty-${i}`} className="aspect-square bg-slate-900/40 rounded-lg border-2 border-dashed border-slate-800"></div>
-                ))}
-              </div>
-            ) : (
-              /* List Layout */
-              <div 
-                className="space-y-2 pb-4"
-                onDragOver={onDragOver}
-                onDrop={handleInventoryDrop}
-              >
-                {sortedItems.map(item => (
-                  <div 
-                    key={item.instanceId}
-                    draggable
-                    onDragStart={(e) => onDragStart(e, item.instanceId, 'inventory')}
-                    className={cn(
-                      "flex items-center justify-between p-3 rounded-xl border-2 cursor-grab active:cursor-grabbing transition-all group",
-                      item.rarity === 'common' ? "border-slate-700 bg-slate-900 text-slate-300" :
-                      item.rarity === 'uncommon' ? "border-emerald-600/30 bg-emerald-950/15 text-emerald-300" :
-                      item.rarity === 'rare' ? "border-blue-600/30 bg-blue-950/15 text-blue-300" :
-                      item.rarity === 'epic' ? "border-purple-600/30 bg-purple-950/15 text-purple-300" :
-                      "border-amber-600/40 bg-amber-950/15 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.05)]"
-                    )}
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded bg-slate-950/40 border border-slate-800 flex items-center justify-center shrink-0">
-                        {item.type === 'weapon' ? <Sword size={16} /> : <Shield size={16} />}
-                      </div>
-                      <div>
-                        <h4 className="font-bold text-white text-xs">{item.name}</h4>
-                        <div className="flex gap-2 text-[9px] font-mono font-bold text-slate-400 mt-0.5">
-                          <span className={cn(
-                            "px-1 rounded text-[8px] uppercase",
-                            item.rarity === 'common' ? "bg-slate-800 text-slate-400" :
-                            item.rarity === 'uncommon' ? "bg-emerald-500/10 text-emerald-400" :
-                            item.rarity === 'rare' ? "bg-blue-500/10 text-blue-400" :
-                            item.rarity === 'epic' ? "bg-purple-500/10 text-purple-400" :
-                            "bg-amber-500/10 text-amber-400"
-                          )}>
-                            {RarityLabels[item.rarity]}
-                          </span>
-                          <span>Typ: {item.type === 'weapon' ? 'Zbraň' : 'Zbroj'}</span>
-                          {item.attack > 0 && <span className="text-red-400">Útok: +{item.attack}</span>}
-                          {item.defense > 0 && <span className="text-emerald-400">Obrana: +{item.defense}</span>}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <div className="text-right mr-2">
-                        <p className="text-xs font-mono font-black text-amber-400 flex items-center gap-0.5 justify-end">
-                          <Coins size={10} /> {item.value}g
-                        </p>
-                        <p className="text-[8px] text-slate-500 uppercase font-black tracking-wider">Prodejní cena</p>
-                      </div>
-                      {equipItem && (
-                        <button
-                          onClick={() => setEquippingItemId(item.instanceId)}
-                          className="bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1 rounded-lg border border-indigo-700/30 shadow-[0_2px_0_#4f46e5] active:translate-y-0.5 active:shadow-none transition-all flex items-center gap-1 cursor-pointer text-[10px] font-black uppercase tracking-wider whitespace-nowrap"
-                          title="Nasadit hrdinovi"
-                        >
-                          <ShieldAlert size={12} /> Nasadit
-                        </button>
-                      )}
-                      <button
-                        onClick={() => sellItem(item.instanceId)}
-                        className="bg-rose-500 hover:bg-rose-600 text-white p-1.5 rounded-lg border border-rose-600/30 transition-all opacity-0 touch-visible group-hover:opacity-100 cursor-pointer"
-                        title="Prodat předmět"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      {/* Equip Hero Selector Modal */}
-      {equippingItemId && (
-        <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-sm w-full p-5 shadow-2xl relative animate-in fade-in zoom-in duration-200">
-            <button 
-              onClick={() => setEquippingItemId(null)}
-              className="absolute top-4 right-4 text-slate-400 hover:text-white"
-            >
-              <X size={18} />
-            </button>
-            
-            <h3 className="text-sm font-black uppercase tracking-wider text-amber-400 mb-1 flex items-center gap-1.5">
-              <Sparkles size={16} /> Nasadit výbavu
-            </h3>
-            <p className="text-[10px] text-slate-400 font-bold mb-4 uppercase">
-              Vyberte hrdinu, kterému chcete nasadit předmět:
-            </p>
-            
-            {/* Item Preview */}
-            {(() => {
-              const item = gameState.inventory.find(i => i.instanceId === equippingItemId);
-              if (!item) return null;
-              return (
-                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800 mb-4 flex items-center gap-3">
-                  <div className="w-10 h-10 bg-slate-900 border border-slate-700 rounded-lg flex items-center justify-center text-white text-lg">
-                    {item.type === 'weapon' ? <Sword size={20} /> : <Shield size={20} />}
-                  </div>
-                  <div>
-                    <h4 className="font-bold text-white text-xs">{item.name}</h4>
-                    <p className="text-[10px] text-slate-400 font-mono">
-                      {item.type === 'weapon' ? `Útok +${item.attack}` : `Obrana +${item.defense}`}
-                    </p>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Heroes List */}
-            <div className="space-y-2 max-h-60 overflow-y-auto custom-scrollbar">
-              {gameState.heroes.length === 0 ? (
-                <p className="text-xs text-slate-500 italic text-center py-4">Nemáte žádné naverbované hrdiny.</p>
-              ) : (
-                gameState.heroes.map(hero => {
-                  const item = gameState.inventory.find(i => i.instanceId === equippingItemId);
-                  if (!item) return null;
-                  const currentlyEquipped = item.type === 'weapon' ? hero.equipment.weapon : hero.equipment.armor;
-                  
-                  return (
-                    <button
-                      key={hero.id}
-                      onClick={() => {
-                        if (equipItem) {
-                          equipItem(hero.id, item.instanceId, item.type as 'weapon' | 'armor');
-                        }
-                        setEquippingItemId(null);
-                      }}
-                      className="w-full text-left p-3 rounded-xl bg-slate-800/40 hover:bg-slate-800 border border-slate-700/50 hover:border-slate-500 transition-all flex items-center justify-between group"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-full bg-slate-950 flex items-center justify-center font-bold text-xs text-amber-400">
-                          {hero.level}
-                        </div>
-                        <div>
-                          <h5 className="font-bold text-xs text-white group-hover:text-amber-400 transition-colors">{hero.name}</h5>
-                          <p className="text-[10px] text-slate-400">
-                            {HeroClassLabels[hero.heroClass] || hero.heroClass} • {hero.status === 'idle' ? 'Doma' : 'Na výpravě'}
-                          </p>
-                        </div>
-                      </div>
-                      
-                      {currentlyEquipped ? (
-                        <div className="text-[9px] text-right font-mono text-slate-400 max-w-[120px] truncate">
-                          <p className="text-slate-500 text-[8px] uppercase font-bold">Nahradí:</p>
-                          <p className="truncate font-black text-rose-400">{currentlyEquipped.name}</p>
-                        </div>
-                      ) : (
-                        <span className="text-[9px] font-black uppercase text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
-                          Volný slot
-                        </span>
-                      )}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
+      {items.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 text-slate-500 py-12 text-center">
+          <PackageOpen size={28} />
+          <p className="text-sm">{gameState.inventory.length === 0 ? 'Truhla je prázdná. Kořist z výprav a výrobky kovárny se objeví tady.' : 'Filtru neodpovídá žádný předmět.'}</p>
+          <p className="text-[11px]">Sem jde přetáhnout výbavu hrdiny a sundat ji.</p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 @xl:grid-cols-3 @4xl:grid-cols-4 @6xl:grid-cols-5 gap-2">
+          {items.map(item => {
+            const better = gameState.heroes.filter(h => {
+              const current = h.equipment[item.type];
+              return !current || itemPower(item) > itemPower(current);
+            });
+            return (
+              <ItemCard
+                key={item.instanceId}
+                item={item}
+                draggable
+                onDragStart={e => startItemDrag(e, { from: 'inventory', itemId: item.instanceId })}
+                onClick={() => setOpenItemId(item.instanceId)}
+                badge={better.length > 0 ? (
+                  <span className="text-[9px] font-black text-emerald-300 mt-0.5 flex items-center gap-0.5 truncate">
+                    <ArrowUp size={9} /> {better.length === 1 ? better[0].name : `${better.length} hrdinové`}
+                  </span>
+                ) : undefined}
+              />
+            );
+          })}
         </div>
       )}
+
+      {openItem && <ItemActions item={openItem} onClose={() => setOpenItemId(null)} onEnhance={onEnhance} />}
     </div>
+  );
+}
+
+function Supplies({ onOpenForge }: { onOpenForge: (tab: 'materials' | 'alchemy') => void }) {
+  const { gameState } = useGame();
+  return (
+    <div className="flex flex-col gap-4">
+      <div>
+        <h3 className={cn(sectionTitleClass, 'mb-2')}>Lektvary</h3>
+        <div className="grid grid-cols-1 @xl:grid-cols-2 gap-2">
+          {(Object.keys(POTIONS) as PotionId[]).map(id => (
+            <div key={id} className="gothic-card rounded-xl p-3 flex items-center gap-3">
+              <span className="text-2xl">{POTIONS[id].icon}</span>
+              <div className="flex-1 min-w-0">
+                <div className="font-black text-sm text-white">{POTIONS[id].name}</div>
+                <div className="text-[11px] text-slate-400 leading-snug">{POTIONS[id].description}</div>
+              </div>
+              <span className="text-xl font-black font-mono text-emerald-300">{gameState.potions?.[id] ?? 0}</span>
+            </div>
+          ))}
+        </div>
+        <button onClick={() => onOpenForge('alchemy')} className={buttonClass('ghost', 'sm', 'mt-2')}><FlaskConical size={12} /> Uvařit v alchymii</button>
+      </div>
+      <div>
+        <h3 className={cn(sectionTitleClass, 'mb-2')}>Suroviny a polotovary</h3>
+        <div className="grid grid-cols-1 @xl:grid-cols-2 gap-2">
+          {MATERIAL_KEYS.map(key => (
+            <div key={key} className="gothic-card rounded-xl p-3 flex items-center gap-3">
+              <span className="text-2xl">{MATERIALS[key].icon}</span>
+              <div className="flex-1 min-w-0">
+                <div className="font-black text-sm text-white">{MATERIALS[key].name}</div>
+                <div className="text-[11px] text-slate-400 leading-snug">{MATERIALS[key].description}</div>
+              </div>
+              <span className="text-xl font-black font-mono text-sky-300">{formatNumber(gameState.materialsInventory[key])}</span>
+            </div>
+          ))}
+        </div>
+        <button onClick={() => onOpenForge('materials')} className={buttonClass('ghost', 'sm', 'mt-2')}><Hammer size={12} /> Zpracovat v kovárně</button>
+      </div>
+    </div>
+  );
+}
+
+interface Props {
+  onEnhance: (itemId: string) => void;
+  onOpenForge: (tab: 'materials' | 'alchemy') => void;
+}
+
+export default function GuildInventory({ onEnhance, onOpenForge }: Props) {
+  const { gameState } = useGame();
+  const [view, setView] = useState<'equipment' | 'supplies'>('equipment');
+  return (
+    <section className={cn(panelClass, 'flex-1 flex flex-col min-h-0')}>
+      <div className="p-3 border-b border-slate-800/80 shrink-0 flex flex-wrap items-center gap-2">
+        <h2 className={cn(sectionTitleClass, 'mr-auto flex items-center gap-1.5')}><Backpack size={13} /> Sklad gildy</h2>
+        <div className="flex gap-1 bg-slate-950/50 p-1 rounded-lg border border-slate-800">
+          <button onClick={() => setView('equipment')} className={tabClass(view === 'equipment', 'py-1')}>Výbava {gameState.inventory.length}/{INVENTORY_LIMIT}</button>
+          <button onClick={() => setView('supplies')} className={tabClass(view === 'supplies', 'py-1')}>Zásoby</button>
+        </div>
+      </div>
+      <div className="flex-1 overflow-y-auto custom-scrollbar p-3 min-h-0">
+        {view === 'equipment' ? <Equipment onEnhance={onEnhance} /> : <Supplies onOpenForge={onOpenForge} />}
+      </div>
+    </section>
   );
 }
